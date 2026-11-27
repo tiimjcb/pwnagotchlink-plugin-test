@@ -1,6 +1,5 @@
 [main.plugins.pwnagotchlink]
 enabled = true
-pisugar = false
 allow_pwnagotchlink_pairing = false
 
 # Uses bettercap.handshakes automatically; set handshakes_dir only to override it.

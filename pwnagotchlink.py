@@ -1,3 +1,4 @@
+import ast
 import base64
 import hashlib
 import hmac
@@ -8,6 +9,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
@@ -27,24 +29,6 @@ import pwnagotchi
 import pwnagotchi.plugins as plugins
 import tomlkit
 from flask import Response, jsonify, send_file, stream_with_context
-
-
-class _MockPiSugarModule:
-    class PiSugarServer:
-        def __init__(self, *args, **kwargs):
-            """Accept the PiSugar constructor signature without performing any setup."""
-            pass
-
-        @property
-        def battery_level(self):
-            """Return no battery level when PiSugar support is unavailable."""
-            return None
-
-        @property
-        def battery_charging(self):
-            """Report a non-charging state when PiSugar support is unavailable."""
-            return False
-
 
 
 class PwnagotchLink(plugins.Plugin):
@@ -77,16 +61,19 @@ class PwnagotchLink(plugins.Plugin):
         "plugins/toggle", "plugin-toggle", "plugins/config/set", "plugins/config/add", "plugins/config/delete",
         "handshakes/delete", "handshake/add-gps", "handshakes/add-gps", "handshake/set-location",
         "live-activity/start", "live-activity/stop",
-        "backend/forget-token",
+        "backend/forget-token", "update",
         "restart", "reboot", "shutdown", "reset-rpizero2-wifi", "disable-pairing-mode", "disable-pwnagotchi-pairing",
     ))
+    UPDATE_REPOSITORY = "tiimjcb/pwnagotchlink-plugin-test"
+    UPDATE_MAX_BYTES = 2 * 1024 * 1024
+    UPDATE_TIMEOUT = 15
     REGISTER_MIN_APP_MAJOR = 1
     # TODO before merging into main: restore the production backend URL.
     BACKEND_BASE_URL = "https://api-preprod.pwnagotch.link"
     BACKEND_HTTP_TIMEOUT = 10
     BACKEND_HANDSHAKE_ATTEMPTS = 3
     BACKEND_HANDSHAKE_RETRY_DELAY = 1.0
-    LIVE_ACTIVITY_HEARTBEAT_INTERVAL = 60.0
+    LIVE_ACTIVITY_HEARTBEAT_INTERVAL = 20.0
     SYSTEM_COMMAND_TIMEOUT = 3.0
 
     ACTIVITY_SCANNING = "scanning"
@@ -136,9 +123,9 @@ class PwnagotchLink(plugins.Plugin):
 
     def __init__(self):
         """Initialize runtime state used by HTTP handlers, SSE, and callbacks."""
+        self._update_lock = threading.Lock()
         self._lock = threading.RLock()
         self._handshake_sync_lock = threading.RLock()
-        self._handshake_sync_boot = uuid.uuid4().hex
         self._handshake_snapshots = {}
         self._handshake_snapshot_job = None
         self._handshake_reconcile_lock = threading.Lock()
@@ -187,7 +174,6 @@ class PwnagotchLink(plugins.Plugin):
         self._last_backend_battery = None
 
         self._pisugar = None
-        self._pisugar_initialized = False
 
         self._device_id = None
         self._auth_token = None
@@ -527,6 +513,9 @@ class PwnagotchLink(plugins.Plugin):
                 error = self._mutation_request_error(request)
                 if error is not None:
                     return error
+
+            if clean_path == "update":
+                return self._handle_update(request)
 
             if clean_path == "pair":
                 return self._handle_pair(request)
@@ -1642,16 +1631,28 @@ class PwnagotchLink(plugins.Plugin):
             self._live_activity_stop_event = stop_event
 
         def heartbeat_loop():
-            while not stop_event.wait(self.LIVE_ACTIVITY_HEARTBEAT_INTERVAL):
+            interval = self.LIVE_ACTIVITY_HEARTBEAT_INTERVAL
+            next_attempt = time.monotonic() + interval
+            while not stop_event.wait(max(0, next_attempt - time.monotonic())):
                 with self._lock:
                     if not self.live_activity_enabled or self._live_activity_stop_event is not stop_event:
                         return
                     session_id = self.live_activity_session_id
-                token = self._get_backend_auth_token()
-                if not token:
-                    logging.warning("[pwnagotchlink] Live Activity heartbeat skipped: backend token unavailable")
-                    continue
-                self._send_live_activity_heartbeat(session_id, token)
+                try:
+                    token = self._get_backend_auth_token()
+                    if token:
+                        self._send_live_activity_heartbeat(session_id, token)
+                    else:
+                        logging.warning("[pwnagotchlink] Live Activity heartbeat skipped: backend token unavailable")
+                except Exception:
+                    # One failed snapshot or unexpected transport exception must not
+                    # permanently kill heartbeats for an otherwise active activity.
+                    logging.exception("[pwnagotchlink] Live Activity heartbeat attempt failed; retrying on next interval")
+                next_attempt += interval
+                now = time.monotonic()
+                if next_attempt <= now:
+                    # No overlapping requests or catch-up burst after a long stall.
+                    next_attempt = now + interval
 
         worker = threading.Thread(target=heartbeat_loop, daemon=True)
         with self._lock:
@@ -2053,6 +2054,77 @@ class PwnagotchLink(plugins.Plugin):
     # -------------------------------------------------------------------------
     # RESTART
     # -------------------------------------------------------------------------
+
+    def _download_update_file(self, url, limit):
+        """Read bounded HTTPS release data without logging response bodies."""
+        req = Request(url, headers={"User-Agent": "PwnagotchLink/" + self.__version__})
+        with urlopen(req, timeout=self.UPDATE_TIMEOUT) as response:
+            data = response.read(limit + 1)
+        if not data or len(data) > limit:
+            raise ValueError("Empty or oversized release asset")
+        return data
+
+    def _handle_update(self, request):
+        """Install a trusted release; authentication/CSRF are enforced by on_webhook."""
+        payload = self._request_json(request)
+        if not isinstance(payload, dict) or set(payload) - {"tag"}:
+            return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
+        tag = payload.get("tag")
+        if tag is not None and (not isinstance(tag, str) or not re.fullmatch(
+                r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
+            return self._json_response({"ok": False, "error": "invalid_release_tag"}), 400
+        if not self._update_lock.acquire(blocking=False):
+            return self._json_response({"ok": False, "error": "update_in_progress"}), 409
+        temporary = None
+        try:
+            logging.info("[pwnagotchlink] update requested repository=%s tag=%s",
+                         self.UPDATE_REPOSITORY, tag or "latest")
+            if tag is None:
+                latest = json.loads(self._download_update_file(
+                    "https://api.github.com/repos/%s/releases/latest" % self.UPDATE_REPOSITORY, 256 * 1024))
+                tag = latest.get("tag_name", "")
+                if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                    raise ValueError("Latest release has an unsupported tag")
+            base = "https://github.com/%s/releases/download/%s/" % (self.UPDATE_REPOSITORY, tag)
+            logging.info("[pwnagotchlink] update downloading release tag=%s", tag)
+            source = self._download_update_file(base + "pwnagotchlink.py", self.UPDATE_MAX_BYTES)
+            checksum = self._download_update_file(base + "pwnagotchlink.py.sha256", 1024).decode("ascii").strip()
+            digest = hashlib.sha256(source).hexdigest()
+            if not re.fullmatch(r"[0-9a-fA-F]{64} [ *]pwnagotchlink\.py", checksum) or not hmac.compare_digest(
+                    digest, checksum[:64].lower()):
+                raise ValueError("Release checksum mismatch")
+            tree = ast.parse(source)
+            compile(tree, "pwnagotchlink.py", "exec")
+            plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PwnagotchLink")
+            version = next(ast.literal_eval(node.value) for node in plugin.body if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets))
+            if version != tag[1:]:
+                raise ValueError("Release tag and plugin version differ")
+            logging.info("[pwnagotchlink] update verified tag=%s bytes=%d sha256=%s", tag, len(source), digest)
+            target = os.path.realpath(__file__)
+            previous = os.stat(target)
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), prefix=".pwnagotchlink-update-",
+                                             delete=False) as stream:
+                temporary = stream.name
+                stream.write(source)
+                stream.flush()
+                os.fchown(stream.fileno(), previous.st_uid, previous.st_gid)
+                os.fchmod(stream.fileno(), previous.st_mode & 0o777)
+                os.fsync(stream.fileno())
+            shutil.copy2(target, target + ".bak")
+            os.replace(temporary, target)
+            temporary = None
+            logging.info("[pwnagotchlink] update installed tag=%s path=%s; scheduling restart", tag, target)
+            self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
+            # Retain the lock until restart, including same-version reinstalls.
+            return self._json_response({"ok": True, "tag": tag, "sha256": digest, "restarting": True}), 200
+        except Exception:
+            logging.exception("[pwnagotchlink] update failed tag=%s; restart not scheduled", tag)
+            self._update_lock.release()
+            return self._json_response({"ok": False, "error": "plugin_update_failed"}), 502
+        finally:
+            if temporary is not None:
+                os.unlink(temporary)
 
     def _handle_restart(self, request):
         """Validate the restart request and schedule the restart asynchronously."""
@@ -3684,7 +3756,7 @@ class PwnagotchLink(plugins.Plugin):
             connection.execute("BEGIN")
             rows = connection.execute("SELECT payload_json FROM handshake_index").fetchall()
             cursor = int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM handshake_changes").fetchone()[0])
-            generation = self._sync_state_value(connection, "sync_generation") + ":" + self._handshake_sync_boot
+            generation = self._sync_state_value(connection, "sync_generation")
         handshakes = [json.loads(row["payload_json"]) for row in rows]
         handshakes.sort(key=lambda item: (item.get("captured_at") or 0, item.get("filename") or ""), reverse=True)
         return handshakes, cursor, generation
@@ -3804,7 +3876,7 @@ class PwnagotchLink(plugins.Plugin):
                 ).fetchone()
                 min_revision = int(bounds["min_revision"])
                 max_revision = int(bounds["max_revision"])
-                generation = self._sync_state_value(connection, "sync_generation") + ":" + self._handshake_sync_boot
+                generation = self._sync_state_value(connection, "sync_generation")
                 cursor_is_pruned = min_revision > 0 and cursor < min_revision - 1
                 reset_required = cursor != 0 and (cursor > max_revision or cursor_is_pruned)
                 if cursor == 0 and min_revision > 1:
@@ -5734,50 +5806,9 @@ class PwnagotchLink(plugins.Plugin):
         return document.unwrap()
 
     def _init_pisugar(self):
-        """Initialize PiSugar support once and fall back to a mock implementation."""
-        if self._pisugar_initialized:
-            return
-
-        self._pisugar_initialized = True
-
-        try:
-            options = self._get_plugin_options()
-            pisugar_enabled = options.get("pisugar", False)
-
-            if not pisugar_enabled:
-                self._pisugar = _MockPiSugarModule.PiSugarServer()
-                return
-
-            try:
-                import importlib
-                pisugarx = importlib.import_module("pwnagotchi.plugins.default.pisugarx")
-                logging.info("[pwnagotchlink] PiSugarX imported")
-            except Exception as e1:
-                try:
-                    import importlib.util
-                    import sys
-                    pisugarx_path = os.path.join(os.path.dirname(plugins.__file__), "default", "pisugarx.py")
-                    spec = importlib.util.spec_from_file_location("pisugarx", pisugarx_path)
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules["pisugarx"] = mod
-                    spec.loader.exec_module(mod)
-                    pisugarx = mod
-                    logging.info("[pwnagotchlink] PiSugarX loaded from fallback path")
-                except Exception as e2:
-                    logging.warning("[pwnagotchlink] PiSugar unavailable: %s ; %s", e1, e2)
-                    self._pisugar = _MockPiSugarModule.PiSugarServer()
-                    return
-
-            try:
-                self._pisugar = pisugarx.PiSugarServer()
-                logging.info("[pwnagotchlink] PiSugar initialized")
-            except Exception as e:
-                logging.warning("[pwnagotchlink] PiSugar init failed: %s", e)
-                self._pisugar = _MockPiSugarModule.PiSugarServer()
-
-        except Exception:
-            logging.debug("[pwnagotchlink] PiSugar init wrapper failed", exc_info=True)
-            self._pisugar = _MockPiSugarModule.PiSugarServer()
+        """Reuse PiSugarX's reader, including after late loading or disabling."""
+        native = getattr(plugins, "loaded", {}).get("pisugarx")
+        self._pisugar = getattr(native, "ps", None)
 
     def _get_power_supply_type(self):
         """Classify the current power source for the mobile companion API."""
@@ -5786,7 +5817,7 @@ class PwnagotchLink(plugins.Plugin):
 
             if self._pisugar is not None:
                 try:
-                    level = self._pisugar.battery_level
+                    level = self._get_battery_level()
                     charging = self._pisugar.battery_charging
 
                     if level is not None:
@@ -5854,7 +5885,7 @@ class PwnagotchLink(plugins.Plugin):
         except Exception:
             pass
 
-        return "unknown"
+        return "usb"
 
     def _has_internet_access(self):
         """Check whether outbound internet connectivity is currently available."""

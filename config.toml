@@ -1,0 +1,10 @@
+[main.plugins.pwnagotchlink]
+enabled = true
+pisugar = false
+allow_pwnagotchlink_pairing = false
+
+# Uses bettercap.handshakes automatically; set handshakes_dir only to override it.
+# handshakes_dir = ""
+
+# Disable all outbound PwnagotchLink API requests when true.
+local_mode = false

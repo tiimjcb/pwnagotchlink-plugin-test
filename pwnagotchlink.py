@@ -1,5 +1,6 @@
 import ast
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -33,7 +34,7 @@ from flask import Response, jsonify, send_file, stream_with_context
 
 class PwnagotchLink(plugins.Plugin):
     __author__ = "tiimjcb"
-    __version__ = "1.0.0"
+    __version__ = "0.1.0"
     __license__ = "MIT"
     __description__ = "Companion API with typed SSE stream for PwnagotchLink iOS app"
 
@@ -42,6 +43,11 @@ class PwnagotchLink(plugins.Plugin):
     SSE_KEEPALIVE_INTERVAL = 20.0
     SSE_SYSTEM_METRICS_INTERVAL = 10.0
     LOG_STREAM_EMIT_INTERVAL = 0.4
+    LOG_STREAM_MAX_PENDING_LINES = 256
+    LOG_LINE_MAX_BYTES = 16 * 1024
+    LOG_READ_MAX_BYTES = 64 * 1024
+    LOG_SNAPSHOT_MAX_BYTES = 512 * 1024
+    BACKEND_RESPONSE_MAX_BYTES = 1024 * 1024
     LOG_STREAM_POLL_INTERVAL = 0.1
     SUBSCRIBER_QUEUE_SIZE = 64
     RESTART_DELAY = 1.5
@@ -64,17 +70,19 @@ class PwnagotchLink(plugins.Plugin):
         "backend/forget-token", "update",
         "restart", "reboot", "shutdown", "reset-rpizero2-wifi", "disable-pairing-mode", "disable-pwnagotchi-pairing",
     ))
+    RELEASE_CHANNEL = "preprod"
     UPDATE_REPOSITORY = "tiimjcb/pwnagotchlink-plugin-test"
     UPDATE_MAX_BYTES = 2 * 1024 * 1024
     UPDATE_TIMEOUT = 15
-    REGISTER_MIN_APP_MAJOR = 1
-    # TODO before merging into main: restore the production backend URL.
+    REGISTER_MIN_APP_MAJOR = 0
     BACKEND_BASE_URL = "https://api-preprod.pwnagotch.link"
     BACKEND_HTTP_TIMEOUT = 10
     BACKEND_HANDSHAKE_ATTEMPTS = 3
     BACKEND_HANDSHAKE_RETRY_DELAY = 1.0
     LIVE_ACTIVITY_HEARTBEAT_INTERVAL = 20.0
     SYSTEM_COMMAND_TIMEOUT = 3.0
+    NETWORK_INFORMATION_CACHE_SECONDS = 2.0
+    INTERNET_PROBE_INTERVAL = 10.0
 
     ACTIVITY_SCANNING = "scanning"
     ACTIVITY_WAITING = "waiting"
@@ -124,6 +132,19 @@ class PwnagotchLink(plugins.Plugin):
     def __init__(self):
         """Initialize runtime state used by HTTP handlers, SSE, and callbacks."""
         self._update_lock = threading.Lock()
+        self._update_job_lock = threading.Lock()
+        self._update_jobs = {}
+        self._network_information_lock = threading.Lock()
+        self._configuration_catalogue = None
+        self._network_information_cache = None
+        self._network_information_at = 0.0
+        self._hardware_information_lock = threading.Lock()
+        self._hardware_information_cache = None
+        self._hardware_information_at = 0.0
+        self._internet_lock = threading.Lock()
+        self._internet_result = None
+        self._internet_checked_at = 0.0
+        self._internet_probe_running = False
         self._lock = threading.RLock()
         self._handshake_sync_lock = threading.RLock()
         self._handshake_snapshots = {}
@@ -139,6 +160,8 @@ class PwnagotchLink(plugins.Plugin):
         self._next_handshake_reconcile_at = 0.0
 
         self._gps_lock = threading.Lock()
+        self._gps_stream_sample_at = 0.0
+        self._gps_stream_snapshot = None
         self._gps_report = None
         self._gps_received_at = None
         self._phone_gps_history = deque(maxlen=self.PHONE_GPS_HISTORY_SIZE)
@@ -207,7 +230,11 @@ class PwnagotchLink(plugins.Plugin):
         self._start_battery_monitor()
         self._set_activity(self.ACTIVITY_SCANNING)
         self._arm_live_activity_boot_resume()
-        if self._has_internet_access():
+        connected = self._has_internet_access()
+        with self._internet_lock:
+            self._internet_result = connected
+            self._internet_checked_at = time.monotonic()
+        if connected:
             self._trigger_live_activity_boot_resume("ready with internet")
         logging.info(
             "[pwnagotchlink] agent ready (handshakes_dir=%s)",
@@ -481,12 +508,14 @@ class PwnagotchLink(plugins.Plugin):
             clean_path = path.lstrip("/") if path else ""
             if clean_path == "" or clean_path == "ping":
                 face, _ = self._read_ui_values("face", "status")
-                return self._json_response({"ok": True, "face": face}), 200
+                return self._json_response({"ok": True, "face": face, "plugin_version": self.__version__,
+                                            "backend_base_url": self._get_backend_base_url(),
+                                            "capabilities": self._stream_capabilities()}), 200
 
             if clean_path == "ping-www":
                 return self._json_response({
                     "ok": True,
-                    "connected": self._has_internet_access(),
+                    "connected": self._cached_internet_access(),
                 }), 200
 
             if clean_path == "csrf-token":
@@ -513,6 +542,9 @@ class PwnagotchLink(plugins.Plugin):
                 error = self._mutation_request_error(request)
                 if error is not None:
                     return error
+
+            if clean_path == "update-status":
+                return self._handle_update_status(request)
 
             if clean_path == "update":
                 return self._handle_update(request)
@@ -544,6 +576,7 @@ class PwnagotchLink(plugins.Plugin):
             if clean_path == "status":
                 logging.debug("[pwnagotchlink] status snapshot requested")
                 network_interfaces = self._list_network_interfaces()
+                hardware = self._hardware_information()
                 whitelist_count = self._get_main_whitelist_count()
                 logging.debug("[pwnagotchlink] status snapshot ready interfaces=%d whitelist=%s", len(network_interfaces), whitelist_count)
                 return self._json_response({
@@ -557,21 +590,22 @@ class PwnagotchLink(plugins.Plugin):
                     "wlan_detected": any(i.get("is_wireless") for i in network_interfaces),
                     "pwnagotchi_version": self._get_pwnagotchi_version(),
                     "plugin_version": self.__version__,
+                    "backend_base_url": self._get_backend_base_url(),
                     "enabled_plugins_count": self._get_enabled_plugins_count(),
                     "gps": self._get_gps_snapshot(),
                     "power_supply_type": self._get_power_supply_type(),
-                    "board_model": self._get_board_model(),
-                    "cpu_model": self._get_cpu_model(),
-                    "cpu_cores": self._get_cpu_cores(),
+                    "board_model": hardware["board_model"],
+                    "cpu_model": hardware["cpu_model"],
+                    "cpu_cores": hardware["cpu_cores"],
                     "cpu_frequency_mhz": self._get_cpu_frequency_mhz(),
-                    "ram_total_mb": self._get_ram_total_mb(),
+                    "ram_total_mb": hardware["ram_total_mb"],
                     "handshakes_dir": self._get_handshakes_dir(),
                 }), 200
 
             if clean_path == "network-interfaces":
                 return self._json_response({
                     "ok": True,
-                    "network_interfaces": self._list_network_interfaces(),
+                    "network_interfaces": self._list_network_interfaces(force=True),
                 }), 200
 
             if clean_path == "config/index":
@@ -1330,14 +1364,12 @@ class PwnagotchLink(plugins.Plugin):
                                     "local_mode": False, "has_backend_token": self._has_backend_auth_token()}), 200
 
     def _get_backend_base_url(self):
-        """Return the configured backend base URL used for server enrollment."""
-        try:
-            options = self._get_plugin_options()
-            value = options.get("backend_base_url", self.BACKEND_BASE_URL)
-            return str(value or "").strip().rstrip("/")
-        except Exception:
-            logging.debug("[pwnagotchlink] failed reading backend_base_url", exc_info=True)
-            return str(self.BACKEND_BASE_URL or "").strip().rstrip("/")
+        # A local TOML override must never redirect a release to another backend.
+        return self.BACKEND_BASE_URL
+
+    @property
+    def _backend_token_key(self):
+        return "backend_auth_token" if self.RELEASE_CHANNEL == "production" else "backend_auth_token_preprod"
 
     def _clear_rejected_backend_token(self, token, status, data):
         """Forget the exact rejected token on invalid authentication or confirmed Premium expiry."""
@@ -1352,12 +1384,12 @@ class PwnagotchLink(plugins.Plugin):
     def _has_backend_auth_token(self):
         """Return whether a backend enrollment token is already persisted."""
         identity = self._read_identity_file()
-        return bool(identity.get("backend_auth_token"))
+        return bool(identity.get(self._backend_token_key))
 
     def _get_backend_auth_token(self):
         """Return the backend bearer token persisted during backend enrollment."""
         identity = self._read_identity_file()
-        token = identity.get("backend_auth_token")
+        token = identity.get(self._backend_token_key)
         return str(token) if token else None
 
     def _write_backend_registration_state(self, token):
@@ -1365,11 +1397,11 @@ class PwnagotchLink(plugins.Plugin):
         try:
             with self._lock:
                 identity = self._read_identity_file()
-                identity["backend_auth_token"] = str(token)
+                identity[self._backend_token_key] = str(token)
                 identity["backend_registered_at"] = self._now_ts()
                 self._write_identity_file(identity)
                 saved_identity = self._read_identity_file()
-                return saved_identity.get("backend_auth_token") == str(token)
+                return saved_identity.get(self._backend_token_key) == str(token)
         except Exception:
             logging.exception("[pwnagotchlink] failed writing backend registration state")
             return False
@@ -1447,7 +1479,7 @@ class PwnagotchLink(plugins.Plugin):
             details = error or data or {}
             logging.warning(
                 "[pwnagotchlink] Live Activity heartbeat failed: %s",
-                details.get("message") or details.get("error") or "unknown error",
+                self._backend_error_code(details),
             )
             if details.get("error") == "activity_not_found":
                 self._forget_live_activity_state("heartbeat activity_not_found")
@@ -1500,6 +1532,8 @@ class PwnagotchLink(plugins.Plugin):
                 return
             payload = self._build_live_activity_payload(session_id, started_at=self._now_ts())
             data, error = self._backend_post_json("/live-activity/resume", payload, token=token)
+            if stop_event.is_set() or self._is_local_mode() or self._get_backend_auth_token() != token:
+                return
             # Rolling upgrades: older backends can still resume their existing session.
             if error is not None and error.get("status") == 404:
                 data, error = self._backend_get_json(hello_path, token=token)
@@ -1511,17 +1545,19 @@ class PwnagotchLink(plugins.Plugin):
         if error is not None:
             logging.info(
                 "[pwnagotchlink] Live Activity boot resume hello failed: %s",
-                error.get("message") or error.get("error") or "unknown error",
+                self._backend_error_code(error),
             )
             return
 
         if isinstance(data, dict) and data.get("ok") is False:
             logging.warning(
                 "[pwnagotchlink] Live Activity boot resume hello rejected: %s",
-                data.get("message") or data.get("error") or "unknown error",
+                self._backend_error_code(data),
             )
             return
 
+        if stop_event.is_set() or self._is_local_mode() or self._get_backend_auth_token() != token:
+            return
         self._mark_backend_hello_success()
         if not (isinstance(data, dict) and data.get("live_activity") is True):
             logging.info("[pwnagotchlink] backend hello reports no active Live Activity")
@@ -1533,6 +1569,8 @@ class PwnagotchLink(plugins.Plugin):
             return
 
         with self._lock:
+            if stop_event.is_set() or self._is_local_mode() or self._get_backend_auth_token() != token:
+                return
             self.live_activity_session_id = resumed_session_id
             self.live_activity_started_at = None
             self.live_activity_session_count = self._session_handshakes
@@ -1707,7 +1745,7 @@ class PwnagotchLink(plugins.Plugin):
                 }
 
         if error is not None:
-            logging.warning("[pwnagotchlink] failed ending Live Activity (%s): %s", reason, error.get("message"))
+            logging.warning("[pwnagotchlink] failed ending Live Activity (%s): %s", reason, self._backend_error_code(error))
             with self._lock:
                 resume_heartbeats = restart_on_failure and token and self._get_backend_auth_token() == token
                 if resume_heartbeats:
@@ -1832,7 +1870,7 @@ class PwnagotchLink(plugins.Plugin):
                 handshake_id or "unknown",
                 attempt,
                 self.BACKEND_HANDSHAKE_ATTEMPTS,
-                error.get("message") or error.get("error") or "unknown error",
+                self._backend_error_code(error),
             )
             if error.get("error") != "backend_unreachable" or attempt >= self.BACKEND_HANDSHAKE_ATTEMPTS:
                 return False
@@ -1844,7 +1882,7 @@ class PwnagotchLink(plugins.Plugin):
                 "[pwnagotchlink] backend rejected handshake notification for %s (id=%s): %s",
                 log_label,
                 handshake_id or "unknown",
-                data.get("message") or data.get("error") or "unknown error",
+                self._backend_error_code(data),
             )
             return False
 
@@ -1858,6 +1896,21 @@ class PwnagotchLink(plugins.Plugin):
             data.get("apns_id") or "none" if isinstance(data, dict) else "none",
         )
         return True
+
+    def _read_backend_json(self, response):
+        raw = response.read(self.BACKEND_RESPONSE_MAX_BYTES + 1)
+        if len(raw) > self.BACKEND_RESPONSE_MAX_BYTES:
+            raise ValueError("backend response exceeds size limit")
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(data, dict):
+            raise ValueError("backend response must be a JSON object")
+        return data
+
+    @staticmethod
+    def _backend_error_code(data):
+        """Log stable diagnostic codes, never free-form server messages or bodies."""
+        code = data.get("error") if isinstance(data, dict) else None
+        return code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else "unknown_error"
 
     def _backend_post_json(self, path, payload, token=None):
         """POST JSON to the backend and return either decoded data or a normalized error."""
@@ -1892,42 +1945,20 @@ class PwnagotchLink(plugins.Plugin):
 
         try:
             with urlopen(req, timeout=self.BACKEND_HTTP_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", errors="replace")
-                data = json.loads(raw) if raw else {}
-                if isinstance(data, dict):
-                    logging.debug(
-                        "[pwnagotchlink] backend POST %s -> HTTP %s keys=%s has_token=%s",
-                        url,
-                        getattr(response, "status", "unknown"),
-                        sorted(data.keys()),
-                        bool(data.get("token") or data.get("backend_auth_token")),
-                    )
-                else:
-                    logging.debug(
-                        "[pwnagotchlink] backend POST %s -> HTTP %s non_dict_json=%s",
-                        url,
-                        getattr(response, "status", "unknown"),
-                        type(data).__name__,
-                    )
+                data = self._read_backend_json(response)
+                logging.debug("[pwnagotchlink] backend POST %s -> HTTP %s", path,
+                              getattr(response, "status", "unknown"))
                 return data, None
         except HTTPError as e:
-            raw = ""
             try:
-                raw = e.read().decode("utf-8", errors="replace")
+                data = self._read_backend_json(e)
             except Exception:
-                pass
-            raw_preview = str(raw or "").replace("\n", " ").replace("\r", " ")[:300]
-            logging.warning(
-                "[pwnagotchlink] backend POST %s -> HTTP %s body=%s",
-                url,
-                e.code,
-                raw_preview or "<empty>",
-            )
-            try:
-                data = json.loads(raw) if raw else {}
-            except Exception:
+                # Broken/truncated HTTP error bodies must preserve the HTTP status.
                 data = {}
-
+            finally:
+                e.close()
+            logging.warning("[pwnagotchlink] backend POST %s -> HTTP %s error=%s",
+                            path, e.code, self._backend_error_code(data))
             self._clear_rejected_backend_token(token, e.code, data)
             return None, {
                 "ok": False,
@@ -1939,7 +1970,7 @@ class PwnagotchLink(plugins.Plugin):
             logging.warning(
                 "[pwnagotchlink] backend POST %s unreachable: %s",
                 url,
-                getattr(e, "reason", e),
+                type(getattr(e, "reason", e)).__name__,
             )
             return None, {
                 "ok": False,
@@ -1988,41 +2019,20 @@ class PwnagotchLink(plugins.Plugin):
 
         try:
             with urlopen(req, timeout=self.BACKEND_HTTP_TIMEOUT) as response:
-                raw = response.read().decode("utf-8", errors="replace")
-                data = json.loads(raw) if raw else {}
-                if isinstance(data, dict):
-                    logging.debug(
-                        "[pwnagotchlink] backend GET %s -> HTTP %s keys=%s",
-                        url,
-                        getattr(response, "status", "unknown"),
-                        sorted(data.keys()),
-                    )
-                else:
-                    logging.debug(
-                        "[pwnagotchlink] backend GET %s -> HTTP %s non_dict_json=%s",
-                        url,
-                        getattr(response, "status", "unknown"),
-                        type(data).__name__,
-                    )
+                data = self._read_backend_json(response)
+                logging.debug("[pwnagotchlink] backend GET %s -> HTTP %s", path,
+                              getattr(response, "status", "unknown"))
                 return data, None
         except HTTPError as e:
-            raw = ""
             try:
-                raw = e.read().decode("utf-8", errors="replace")
+                data = self._read_backend_json(e)
             except Exception:
-                pass
-            raw_preview = str(raw or "").replace("\n", " ").replace("\r", " ")[:300]
-            logging.warning(
-                "[pwnagotchlink] backend GET %s -> HTTP %s body=%s",
-                url,
-                e.code,
-                raw_preview or "<empty>",
-            )
-            try:
-                data = json.loads(raw) if raw else {}
-            except Exception:
+                # Broken/truncated HTTP error bodies must preserve the HTTP status.
                 data = {}
-
+            finally:
+                e.close()
+            logging.warning("[pwnagotchlink] backend GET %s -> HTTP %s error=%s",
+                            path, e.code, self._backend_error_code(data))
             self._clear_rejected_backend_token(token, e.code, data)
             return None, {
                 "ok": False,
@@ -2034,7 +2044,7 @@ class PwnagotchLink(plugins.Plugin):
             logging.warning(
                 "[pwnagotchlink] backend GET %s unreachable: %s",
                 url,
-                getattr(e, "reason", e),
+                type(getattr(e, "reason", e)).__name__,
             )
             return None, {
                 "ok": False,
@@ -2064,28 +2074,96 @@ class PwnagotchLink(plugins.Plugin):
             raise ValueError("Empty or oversized release asset")
         return data
 
+    def _update_job_response(self, job):
+        payload = dict(job)
+        status = 502 if job["state"] == "failed" else (202 if job["state"] == "preparing" else 200)
+        return self._json_response(payload), status
+
+    def _handle_update_status(self, request):
+        if self._request_method(request) != "GET":
+            return self._json_response({"ok": False, "error": "method_not_allowed"}), 405
+        job_id = self._request_arg(request, "job_id")
+        with self._update_job_lock:
+            job = self._update_jobs.get(job_id)
+            if job is not None:
+                return self._update_job_response(job)
+        return self._json_response({"ok": False, "error": "update_job_not_found"}), 404
+
     def _handle_update(self, request):
-        """Install a trusted release; authentication/CSRF are enforced by on_webhook."""
+        """Legacy inline ACK or opt-in job; a job ID is never executed twice."""
         payload = self._request_json(request)
-        if not isinstance(payload, dict) or set(payload) - {"tag"}:
+        if not isinstance(payload, dict) or set(payload) - {"tag", "prepare", "request_id", "channel"}:
+            return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
+        channel = payload.get("channel", self.RELEASE_CHANNEL)
+        if channel not in ("production", "preprod"):
             return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
         tag = payload.get("tag")
         if tag is not None and (not isinstance(tag, str) or not re.fullmatch(
-                r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
+                r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
             return self._json_response({"ok": False, "error": "invalid_release_tag"}), 400
+        if "prepare" in payload or "request_id" in payload:
+            job_id = payload.get("request_id")
+            if payload.get("prepare") is not True or not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+                return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
+            with self._update_job_lock:
+                existing = self._update_jobs.get(job_id)
+                if existing is not None:
+                    if existing.get("requested_tag") != tag or existing.get("channel") != channel:
+                        return self._json_response({"ok": False, "error": "update_job_conflict"}), 409
+                    return self._update_job_response(existing)
+                if not self._update_lock.acquire(blocking=False):
+                    return self._json_response({"ok": False, "error": "update_in_progress"}), 409
+                if len(self._update_jobs) >= 8:
+                    del self._update_jobs[next(iter(self._update_jobs))]
+                job = {"ok": True, "job_id": job_id, "state": "preparing", "requested_tag": tag, "channel": channel}
+                self._update_jobs[job_id] = job
+            def install():
+                try:
+                    result = self._install_update(tag, channel)
+                    with self._update_job_lock:
+                        job.update(result, state="installed")
+                    self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
+                except Exception:
+                    logging.exception("[pwnagotchlink] asynchronous update failed")
+                    with self._update_job_lock:
+                        job.update(ok=False, state="failed", error="plugin_update_failed")
+                    self._update_lock.release()
+            try:
+                threading.Thread(target=install, name="PwnagotchLinkUpdate", daemon=True).start()
+            except Exception:
+                with self._update_job_lock:
+                    job.update(ok=False, state="failed", error="plugin_update_failed")
+                self._update_lock.release()
+                logging.exception("[pwnagotchlink] could not start update worker")
+            with self._update_job_lock:
+                return self._update_job_response(job)
         if not self._update_lock.acquire(blocking=False):
             return self._json_response({"ok": False, "error": "update_in_progress"}), 409
+        try:
+            result = self._install_update(tag, channel)
+            self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
+            return self._json_response(result), 200
+        except Exception:
+            logging.exception("[pwnagotchlink] update failed tag=%s; restart not scheduled", tag)
+            self._update_lock.release()
+            return self._json_response({"ok": False, "error": "plugin_update_failed"}), 502
+
+    def _install_update(self, tag, channel):
+        suffix = "-test" if channel == "preprod" else ""
+        repository = "tiimjcb/pwnagotchlink-plugin" + suffix
+        host = "api-preprod" if channel == "preprod" else "api"
+        expected_url = "https://%s.pwnagotch.link" % host
         temporary = None
         try:
             logging.info("[pwnagotchlink] update requested repository=%s tag=%s",
-                         self.UPDATE_REPOSITORY, tag or "latest")
+                         repository, tag or "latest")
             if tag is None:
                 latest = json.loads(self._download_update_file(
-                    "https://api.github.com/repos/%s/releases/latest" % self.UPDATE_REPOSITORY, 256 * 1024))
+                    "https://api.github.com/repos/%s/releases/latest" % repository, 256 * 1024))
                 tag = latest.get("tag_name", "")
-                if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
                     raise ValueError("Latest release has an unsupported tag")
-            base = "https://github.com/%s/releases/download/%s/" % (self.UPDATE_REPOSITORY, tag)
+            base = "https://github.com/%s/releases/download/%s/" % (repository, tag)
             logging.info("[pwnagotchlink] update downloading release tag=%s", tag)
             source = self._download_update_file(base + "pwnagotchlink.py", self.UPDATE_MAX_BYTES)
             checksum = self._download_update_file(base + "pwnagotchlink.py.sha256", 1024).decode("ascii").strip()
@@ -2096,10 +2174,16 @@ class PwnagotchLink(plugins.Plugin):
             tree = ast.parse(source)
             compile(tree, "pwnagotchlink.py", "exec")
             plugin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PwnagotchLink")
-            version = next(ast.literal_eval(node.value) for node in plugin.body if isinstance(node, ast.Assign)
-                           and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets))
-            if version != tag[1:]:
-                raise ValueError("Release tag and plugin version differ")
+            def constant(name):
+                values = [ast.literal_eval(node.value) for node in plugin.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)]
+                if len(values) != 1:
+                    raise ValueError("Missing or duplicate release constant")
+                return values[0]
+
+            if (constant("__version__") != tag.lstrip("v") or constant("RELEASE_CHANNEL") != channel
+                    or constant("BACKEND_BASE_URL") != expected_url or constant("UPDATE_REPOSITORY") != repository):
+                raise ValueError("Release version or environment mismatch")
             logging.info("[pwnagotchlink] update verified tag=%s bytes=%d sha256=%s", tag, len(source), digest)
             target = os.path.realpath(__file__)
             previous = os.stat(target)
@@ -2115,13 +2199,7 @@ class PwnagotchLink(plugins.Plugin):
             os.replace(temporary, target)
             temporary = None
             logging.info("[pwnagotchlink] update installed tag=%s path=%s; scheduling restart", tag, target)
-            self._schedule_restart_in_mode(str(self._get_mode() or "AUTO").upper())
-            # Retain the lock until restart, including same-version reinstalls.
-            return self._json_response({"ok": True, "tag": tag, "sha256": digest, "restarting": True}), 200
-        except Exception:
-            logging.exception("[pwnagotchlink] update failed tag=%s; restart not scheduled", tag)
-            self._update_lock.release()
-            return self._json_response({"ok": False, "error": "plugin_update_failed"}), 502
+            return {"ok": True, "tag": tag, "sha256": digest, "restarting": True}
         finally:
             if temporary is not None:
                 os.unlink(temporary)
@@ -2476,6 +2554,45 @@ class PwnagotchLink(plugins.Plugin):
     # SSE
     # -------------------------------------------------------------------------
 
+    def _stream_capabilities(self):
+        return ["handshake_journal_v1", "receiver_gps_sse_v1", "async_update_v1"]
+
+    def _stream_info(self):
+        """Advertise only a reconciled durable cursor; never scan captures on the SSE thread."""
+        journal = None
+        try:
+            with closing(self._open_handshake_sync_store()) as connection, connection:
+                connection.execute("BEGIN")
+                reconciled = self._safe_int(self._sync_state_value(connection, "handshake_last_reconcile_at"))
+                age = self._now_ts() - reconciled if reconciled is not None else None
+                current = (age is not None and 0 <= age < self.HANDSHAKE_RECONCILE_INTERVAL
+                           and not self._handshake_reconcile_lock.locked()
+                           and self._sync_state_value(connection, "capture_metadata_version") == "2"
+                           and self._sync_state_value(connection, "handshake_dir_fingerprint") ==
+                               json.dumps(self._path_fingerprint(self._get_handshakes_dir()), sort_keys=True)
+                           and self._potfile_cache_fingerprint ==
+                               json.dumps(self._path_fingerprint(self._get_potfile_path()), sort_keys=True))
+                journal = {"generation": self._sync_state_value(connection, "sync_generation"),
+                           "cursor": int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM handshake_changes").fetchone()[0]),
+                           "is_current": current}
+        except Exception:
+            logging.warning("[pwnagotchlink] journal negotiation unavailable", exc_info=True)
+        return {"capabilities": self._stream_capabilities(), "handshake_journal": journal}
+
+    def _publish_receiver_gps_if_changed(self):
+        # All SSE subscribers share one sample and one publication every three seconds.
+        with self._gps_lock:
+            now = time.monotonic()
+            if now - self._gps_stream_sample_at < 3:
+                return
+            self._gps_stream_sample_at = now
+        snapshot = self._get_gps_snapshot()
+        with self._gps_lock:
+            if snapshot == self._gps_stream_snapshot:
+                return
+            self._gps_stream_snapshot = snapshot
+        self._broadcast_event("receiver_gps_updated", snapshot)
+
     def _stream_response(self):
         """Create the SSE response consumed by the companion mobile application."""
         subscriber_id, subscriber_queue = self._add_subscriber()
@@ -2483,18 +2600,24 @@ class PwnagotchLink(plugins.Plugin):
         def generate():
             """Yield the initial state followed by subscriber events and keepalives."""
             try:
+                yield self._format_sse("stream_info", self._stream_info())
+                yield self._format_sse("receiver_gps_updated", self._get_gps_snapshot())
                 initial_state = self._build_ui_state()
                 self._remember_initial_status_state(initial_state)
                 if not self._is_ignored_status_placeholder(initial_state):
                     yield self._format_sse("status_update", initial_state)
                 yield self._format_sse(self.SYSTEM_METRICS_EVENT, self._build_system_metrics_state())
 
+                next_gps_at = time.monotonic() + 3
                 next_reconcile_at = time.monotonic() + self.HANDSHAKE_RECONCILE_INTERVAL
                 next_metrics_at = time.monotonic() + self.SSE_SYSTEM_METRICS_INTERVAL
                 next_keepalive_at = time.monotonic() + self.SSE_KEEPALIVE_INTERVAL
 
                 while True:
                     now = time.monotonic()
+                    if now >= next_gps_at:
+                        self._publish_receiver_gps_if_changed()
+                        next_gps_at = now + 3
                     if now >= next_reconcile_at:
                         self._schedule_handshake_reconciliation()
                         next_reconcile_at = now + self.HANDSHAKE_RECONCILE_INTERVAL
@@ -2506,7 +2629,7 @@ class PwnagotchLink(plugins.Plugin):
                         next_metrics_at = now + self.SSE_SYSTEM_METRICS_INTERVAL
                         next_keepalive_at = now + self.SSE_KEEPALIVE_INTERVAL
 
-                    timeout = max(0.0, min(next_metrics_at, next_keepalive_at) - time.monotonic())
+                    timeout = max(0.0, min(next_metrics_at, next_keepalive_at, next_gps_at) - time.monotonic())
 
                     try:
                         item = subscriber_queue.get(timeout=timeout)
@@ -2545,8 +2668,10 @@ class PwnagotchLink(plugins.Plugin):
 
         def generate():
             """Yield the initial snapshot then follow appended log lines."""
+            state = None
             try:
-                snapshot = self._read_log_tail_snapshot(log_path, tail_lines)
+                state = self._open_log_follow_state(log_path)
+                snapshot = self._read_log_tail_snapshot(log_path, tail_lines, state)
                 yield self._format_sse("snapshot", {
                     "path": log_path,
                     "requested_lines": tail_lines,
@@ -2555,10 +2680,10 @@ class PwnagotchLink(plugins.Plugin):
 
                 next_keepalive_at = time.monotonic() + self.SSE_KEEPALIVE_INTERVAL
                 next_emit_at = time.monotonic()
-                pending_lines = deque()
-                state = None
+                pending_lines = deque(maxlen=self.LOG_STREAM_MAX_PENDING_LINES)
+                dropped_lines = 0
 
-                while True:
+                while not self._handshake_shutdown.is_set():
                     emitted = False
                     state = self._refresh_log_follow_state(log_path, state)
 
@@ -2566,22 +2691,21 @@ class PwnagotchLink(plugins.Plugin):
                         if time.monotonic() >= next_keepalive_at:
                             yield ": keepalive\n\n"
                             next_keepalive_at = time.monotonic() + self.SSE_KEEPALIVE_INTERVAL
-                        time.sleep(self.LOG_STREAM_POLL_INTERVAL)
+                        self._handshake_shutdown.wait(self.LOG_STREAM_POLL_INTERVAL)
                         continue
 
-                    while True:
-                        line = state["handle"].readline()
-                        if not line:
-                            break
-
-                        parsed = self._make_log_line_payload(line)
-                        if parsed is None:
-                            continue
-
+                    for parsed in self._read_log_follow_lines(state):
+                        if len(pending_lines) == pending_lines.maxlen:
+                            dropped_lines += 1
                         pending_lines.append(parsed)
 
                     now = time.monotonic()
                     if pending_lines and now >= next_emit_at:
+                        if dropped_lines:
+                            yield self._format_sse("line", {"text":
+                                "[pwnagotchlink] log stream skipped %d lines (client too slow)" % dropped_lines
+                            }, include_session=False)
+                            dropped_lines = 0
                         yield self._format_sse("line", pending_lines.popleft(), include_session=False)
                         emitted = True
                         now = time.monotonic()
@@ -2592,7 +2716,7 @@ class PwnagotchLink(plugins.Plugin):
                         yield ": keepalive\n\n"
                         next_keepalive_at = time.monotonic() + self.SSE_KEEPALIVE_INTERVAL
 
-                    time.sleep(self.LOG_STREAM_POLL_INTERVAL)
+                    self._handshake_shutdown.wait(self.LOG_STREAM_POLL_INTERVAL)
 
             except GeneratorExit:
                 pass
@@ -2640,43 +2764,72 @@ class PwnagotchLink(plugins.Plugin):
 
         return "/etc/pwnagotchi/log/pwnagotchi.log"
 
-    def _read_log_tail_snapshot(self, log_path, tail_lines):
-        """Read the last N lines from the configured log file."""
-        if not os.path.exists(log_path):
-            logging.warning("[pwnagotchlink] log file not found for snapshot: %s", log_path)
+    def _read_log_tail_snapshot(self, log_path, tail_lines, state=None):
+        """Read a bounded tail, leaving the same handle at the snapshot boundary."""
+        own_state = state is None
+        state = state or self._open_log_follow_state(log_path)
+        if state is None:
             return []
-
-        lines = deque(maxlen=tail_lines)
+        handle = state["handle"]
         try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                for raw_line in f:
-                    parsed = self._make_log_line_payload(raw_line)
-                    if parsed is not None:
-                        lines.append(parsed)
-        except Exception:
-            logging.exception("[pwnagotchlink] failed reading log tail snapshot: %s", log_path)
+            end = handle.tell()
+            start = max(0, end - self.LOG_SNAPSHOT_MAX_BYTES)
+            handle.seek(start)
+            raw = handle.read(end - start)
+            # Never include the fragment of a line cut by the byte limit.
+            if start:
+                raw = raw.partition(b"\n")[2]
+            parts = raw.split(b"\n")
+            # Keep an unfinished last line for the follower instead of splitting it.
+            state["partial"] = parts.pop()[:self.LOG_LINE_MAX_BYTES]
+            state["partial_truncated"] = len(raw.rsplit(b"\n", 1)[-1]) > self.LOG_LINE_MAX_BYTES
+            lines = (self._make_log_line_payload(line[:self.LOG_LINE_MAX_BYTES]) for line in parts)
+            return list(deque((line for line in lines if line is not None), maxlen=tail_lines))
+        except OSError:
+            logging.exception("[pwnagotchlink] failed reading log tail snapshot")
             return []
+        finally:
+            if own_state:
+                self._close_log_follow_state(state)
 
-        return list(lines)
-
-    def _open_log_follow_state(self, log_path):
-        """Open the log file in follow mode and seek to the current end."""
-        if not os.path.exists(log_path):
+    def _open_log_follow_state(self, log_path, at_end=True):
+        """Open once so snapshot and following share a file and an exact boundary."""
+        try:
+            handle = open(log_path, "rb")
+        except FileNotFoundError:
             return None
+        try:
+            if at_end:
+                handle.seek(0, os.SEEK_END)
+            stat = os.fstat(handle.fileno())
+            return {"handle": handle, "inode": stat.st_ino, "position": handle.tell(),
+                    "partial": b"", "partial_truncated": False}
+        except Exception:
+            handle.close()
+            raise
 
-        handle = open(log_path, "r", encoding="utf-8", errors="replace")
-        handle.seek(0, os.SEEK_END)
-        stat = os.fstat(handle.fileno())
-        return {
-            "handle": handle,
-            "inode": getattr(stat, "st_ino", None),
-            "position": handle.tell(),
-        }
+    def _read_log_follow_lines(self, state):
+        """Bound work per poll and keep partial/oversized lines in bounded memory."""
+        raw = state["handle"].read(self.LOG_READ_MAX_BYTES)
+        parts = raw.split(b"\n")
+        lines = []
+        for index, part in enumerate(parts):
+            available = self.LOG_LINE_MAX_BYTES - len(state["partial"])
+            state["partial"] += part[:available]
+            state["partial_truncated"] |= len(part) > available
+            if index < len(parts) - 1:
+                text = state["partial"] + (b" [truncated]" if state["partial_truncated"] else b"")
+                parsed = self._make_log_line_payload(text)
+                if parsed is not None:
+                    lines.append(parsed)
+                state["partial"] = b""
+                state["partial_truncated"] = False
+        return lines
 
     def _refresh_log_follow_state(self, log_path, state):
         """Reopen the follower when the log file is rotated or truncated."""
         if not state or state.get("handle") is None:
-            return self._open_log_follow_state(log_path)
+            return self._open_log_follow_state(log_path, at_end=False)
 
         handle = state["handle"]
 
@@ -2684,7 +2837,7 @@ class PwnagotchLink(plugins.Plugin):
             current_pos = handle.tell()
         except Exception:
             self._close_log_follow_state(state)
-            return self._open_log_follow_state(log_path)
+            return self._open_log_follow_state(log_path, at_end=False)
 
         if not os.path.exists(log_path):
             return state
@@ -2711,10 +2864,7 @@ class PwnagotchLink(plugins.Plugin):
         )
         self._close_log_follow_state(state)
 
-        new_state = self._open_log_follow_state(log_path)
-        if (rotated or truncated) and new_state is not None and new_state.get("handle") is not None:
-            new_state["handle"].seek(0, os.SEEK_SET)
-        return new_state
+        return self._open_log_follow_state(log_path, at_end=False)
 
     def _close_log_follow_state(self, state):
         """Close a log follower file handle if one is open."""
@@ -2727,6 +2877,8 @@ class PwnagotchLink(plugins.Plugin):
 
     def _make_log_line_payload(self, raw_line):
         """Normalize one raw log line for the SSE log stream."""
+        if isinstance(raw_line, bytes):
+            raw_line = raw_line.decode("utf-8", errors="replace")
         text = str(raw_line or "").rstrip("\r\n")
         if not text:
             return None
@@ -2934,7 +3086,7 @@ class PwnagotchLink(plugins.Plugin):
 
             source_size = os.path.getsize(log_path)
             start_offset = max(0, source_size - self.LOG_DOWNLOAD_MAX_BYTES)
-            logging.info(
+            logging.debug(
                 "[pwnagotchlink] creating log download snapshot from %s (%d bytes total, offset=%d, max=%d) to %s",
                 log_path,
                 source_size,
@@ -2944,22 +3096,26 @@ class PwnagotchLink(plugins.Plugin):
             )
 
             with open(log_path, "rb") as src, open(temp_path, "wb") as dst:
+                source_size = os.fstat(src.fileno()).st_size
+                start_offset = max(0, source_size - self.LOG_DOWNLOAD_MAX_BYTES)
                 src.seek(start_offset, os.SEEK_SET)
                 if start_offset > 0:
-                    skipped = src.readline()
-                    logging.info(
+                    skipped = src.readline(source_size - start_offset)
+                    logging.debug(
                         "[pwnagotchlink] skipped leading partial log line chunk (%d bytes) for clean snapshot start",
                         len(skipped or b""),
                     )
 
-                while True:
-                    chunk = src.read(64 * 1024)
+                remaining = source_size - src.tell()
+                while remaining > 0:
+                    chunk = src.read(min(64 * 1024, remaining))
                     if not chunk:
                         break
                     dst.write(chunk)
+                    remaining -= len(chunk)
 
             snapshot_size = os.path.getsize(temp_path)
-            logging.info(
+            logging.debug(
                 "[pwnagotchlink] log snapshot ready: %s (%d bytes)",
                 temp_path,
                 snapshot_size,
@@ -2969,7 +3125,7 @@ class PwnagotchLink(plugins.Plugin):
                 try:
                     if temp_path and os.path.exists(temp_path):
                         os.remove(temp_path)
-                        logging.info("[pwnagotchlink] deleted temporary log snapshot: %s", temp_path)
+                        logging.debug("[pwnagotchlink] deleted temporary log snapshot: %s", temp_path)
                 except Exception:
                     logging.exception("[pwnagotchlink] failed deleting temporary log snapshot: %s", temp_path)
 
@@ -2987,8 +3143,10 @@ class PwnagotchLink(plugins.Plugin):
                     as_attachment=True,
                 )
 
+            # Flask's file passthrough otherwise bypasses Response.close callbacks.
+            response.direct_passthrough = False
             response.call_on_close(cleanup_temp_copy)
-            logging.info(
+            logging.debug(
                 "[pwnagotchlink] sending log snapshot download: %s (%d bytes)",
                 temp_path,
                 snapshot_size,
@@ -3000,7 +3158,7 @@ class PwnagotchLink(plugins.Plugin):
             if temp_path and os.path.exists(temp_path):
                 try:
                     os.remove(temp_path)
-                    logging.info("[pwnagotchlink] cleaned up failed log snapshot: %s", temp_path)
+                    logging.debug("[pwnagotchlink] cleaned up failed log snapshot: %s", temp_path)
                 except Exception:
                     logging.exception("[pwnagotchlink] failed cleaning up broken log snapshot: %s", temp_path)
             return self._json_response({
@@ -3219,9 +3377,9 @@ class PwnagotchLink(plugins.Plugin):
                 self._phone_gps_history.append((gps, time.monotonic(),
                                                 max(0.0, time.time() - measured_at)))
         logging.info(
-            "[pwnagotchlink] phone GPS received: lat=%.6f lon=%.6f accuracy_m=%.1f "
+            "[pwnagotchlink] phone GPS received: accuracy_m=%.1f "
             "measured_at=%s age_s=%.1f duplicate=%s",
-            gps["latitude"], gps["longitude"], gps["accuracy"], gps["timestamp"],
+            gps["accuracy"], gps["timestamp"],
             gps["received_at"] - measured_at, duplicate,
         )
         return self._config_json_response({"ok": True, "enabled": True, "accepted": True,
@@ -3276,9 +3434,9 @@ class PwnagotchLink(plugins.Plugin):
                     os.unlink(temporary)
             measured_at = self._gps_measurement_time(gps["timestamp"])
             logging.info(
-                "[pwnagotchlink] handshake GPS added: filename=%s source=%s lat=%.6f lon=%.6f "
+                "[pwnagotchlink] handshake GPS added: filename=%s source=%s "
                 "accuracy_m=%s measured_at=%s capture_offset_s=%s",
-                os.path.basename(capture_path), gps.get("source"), gps["latitude"], gps["longitude"],
+                os.path.basename(capture_path), gps.get("source"),
                 gps.get("accuracy"), gps["timestamp"], round(measured_at - captured_at, 1) if measured_at is not None else None,
             )
             return True, gps
@@ -4693,7 +4851,19 @@ class PwnagotchLink(plugins.Plugin):
 
         return None
 
-    def _list_network_interfaces(self):
+    def _list_network_interfaces(self, force=False):
+        # Serialize the expensive ip/iw reads, without holding the main plugin/SSE lock.
+        with self._network_information_lock:
+            now = time.monotonic()
+            if (not force and self._network_information_cache is not None
+                    and now - self._network_information_at < self.NETWORK_INFORMATION_CACHE_SECONDS):
+                return copy.deepcopy(self._network_information_cache)
+            result = self._read_network_interfaces()
+            self._network_information_cache = result
+            self._network_information_at = time.monotonic()
+            return copy.deepcopy(result)
+
+    def _read_network_interfaces(self):
         """Return the network interfaces exposed by the kernel with light enrichment."""
         modes = self._get_wifi_modes()
         interfaces = []
@@ -5276,30 +5446,37 @@ class PwnagotchLink(plugins.Plugin):
                 "secret_suffixes": self.CONFIG_SECRET_SUFFIXES, "secure_transport": secure}
 
     def _configuration_index(self, document, raw, query="", secure=False):
-        root, categories = document.unwrap(), []
-        query = query.strip().casefold()
-        def visit(table, path):
-            items = self._config_items(table, path)
-            matches = query in ".".join(path).casefold() or any(query in key.casefold() for key, _ in items)
-            if (path or any(not isinstance(value, dict) for _, value in items)) and (not query or matches):
-                categories.append(self._config_category(table, path))
-            if query or not path:
-                for key, value in items:
+        revision = self._config_revision(raw)
+        key = (revision, tuple(sorted(plugins.database)),
+               tuple(sorted((str(name), value is not None) for name, value in plugins.loaded.items())))
+        if self._configuration_catalogue is None or self._configuration_catalogue[0] != key:
+            root = document.unwrap()
+            categories = []
+            def visit(table, path):
+                items = self._config_items(table, path)
+                if path or any(not isinstance(value, dict) for _, value in items):
+                    categories.append((self._config_category(table, path),
+                                       [".".join(path).casefold()] + [name.casefold() for name, _ in items]))
+                for name, value in items:
                     if isinstance(value, dict):
-                        visit(value, path + [key])
-        visit(root, [])
-        configured = root.get("main", {}).get("plugins", {})
-        names = set(configured) | set(plugins.database) | set(plugins.loaded)
-        plugin_items = []
-        for name in sorted(names):
-            table = configured.get(name, {})
-            if query and query not in ("main.plugins." + name).casefold() and not any(
-                query in key.casefold() for key in self._plugin_configuration_keys(table)
-            ):
-                continue
-            plugin_items.append(self._plugin_payload(name, table, name in configured, include_keys=False))
-        return {"ok": True, "revision": self._config_revision(raw), "categories": categories, "plugins": plugin_items,
-                "policy": self._configuration_policy(secure)}
+                        visit(value, path + [name])
+            visit(root, [])
+            configured = root.get("main", {}).get("plugins", {})
+            plugin_items = []
+            for name in sorted(set(configured) | set(plugins.database) | set(plugins.loaded)):
+                table = configured.get(name, {})
+                plugin_items.append((self._plugin_payload(name, table, name in configured, include_keys=False),
+                                     [("main.plugins." + name).casefold()] +
+                                     [value.casefold() for value in self._plugin_configuration_keys(table)]))
+            # Metadata and key names only: never cache/return configuration values or secrets here.
+            self._configuration_catalogue = (key, categories, plugin_items)
+        _, categories, plugin_items = self._configuration_catalogue
+        query = query.strip().casefold()
+        selected_categories = [value for value, terms in categories
+                               if (any(query in term for term in terms) if query else len(value["path"]) <= 1)]
+        selected_plugins = [value for value, terms in plugin_items if not query or any(query in term for term in terms)]
+        return copy.deepcopy({"ok": True, "revision": revision, "categories": selected_categories,
+                              "plugins": selected_plugins, "policy": self._configuration_policy(secure)})
 
     def _handle_configuration_index(self, request):
         if self._request_method(request) != "GET":
@@ -5886,6 +6063,58 @@ class PwnagotchLink(plugins.Plugin):
             pass
 
         return "usb"
+
+    def _cached_internet_access(self):
+        """A local health check never waits for DNS or an outbound connection."""
+        with self._internet_lock:
+            connected = self._internet_result is True
+            if (self._internet_probe_running
+                    or (self._internet_result is not None
+                        and time.monotonic() - self._internet_checked_at < self.INTERNET_PROBE_INTERVAL)
+                    or self._handshake_shutdown.is_set()):
+                return connected
+            self._internet_probe_running = True
+
+        def probe():
+            try:
+                result = bool(self._has_internet_access())
+                with self._internet_lock:
+                    if not self._handshake_shutdown.is_set():
+                        self._internet_result = result
+                        self._internet_checked_at = time.monotonic()
+            except Exception:
+                logging.debug("[pwnagotchlink] connectivity probe failed", exc_info=True)
+                with self._internet_lock:
+                    if not self._handshake_shutdown.is_set():
+                        self._internet_checked_at = time.monotonic()
+                        self._internet_result = False
+            finally:
+                with self._internet_lock:
+                    self._internet_probe_running = False
+
+        try:
+            threading.Thread(target=probe, name="InternetProbe", daemon=True).start()
+        except Exception:
+            with self._internet_lock:
+                self._internet_probe_running = False
+            logging.exception("[pwnagotchlink] could not start connectivity probe")
+        return connected
+
+    def _hardware_information(self):
+        """Cache immutable hardware identity, retrying incomplete startup reads."""
+        with self._hardware_information_lock:
+            cached = self._hardware_information_cache
+            if cached is not None and (all(value is not None for value in cached.values())
+                                       or time.monotonic() - self._hardware_information_at < 5):
+                return dict(cached)
+            self._hardware_information_cache = {
+                "board_model": self._get_board_model(),
+                "cpu_model": self._get_cpu_model(),
+                "cpu_cores": self._get_cpu_cores(),
+                "ram_total_mb": self._get_ram_total_mb(),
+            }
+            self._hardware_information_at = time.monotonic()
+            return dict(self._hardware_information_cache)
 
     def _has_internet_access(self):
         """Check whether outbound internet connectivity is currently available."""

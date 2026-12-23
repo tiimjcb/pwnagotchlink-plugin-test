@@ -11,6 +11,8 @@ Connect your Pwnagotchi to PwnagotchLink (app releasing soon).
 
 ## Installation
 
+Pwnagotchi **2.9.5.8 or later** is required. If the running version is too old or cannot be verified, the plugin stays inactive and logs a warning.
+
 1. Download `pwnagotchlink.py` from [the latest release](https://github.com/tiimjcb/pwnagotchlink-plugin-test/releases/latest) and copy it to your Pwnagotchi's custom plugins directory.
 2. Add the following to `/etc/pwnagotchi/config.toml`:
 
@@ -30,7 +32,11 @@ The plugin runs in Pwnagotchi's Python environment and requires Flask, Flask-WTF
 
 ## Configuration
 
-See [config.toml](config.toml) for the available options.
+See [config.toml](config.toml) for the available options. Add only the plugin settings to your existing file.
+
+Changes are written only to `/etc/pwnagotchi/config.toml`. Avoid editing it with another tool during a save. The plugin keeps the previous five versions alongside the file, starting with `config.toml.pwnagotchlink.bak` (newest) through `.bak.4` (oldest). These backups contain credentials. Keep a separate backup before editing sensitive settings.
+
+Sensitive changes require an app that lists the affected settings for confirmation. Older clients can still save ordinary changes.
 
 | Option | Default | Description |
 | --- | --- | --- |

@@ -1,6 +1,7 @@
 import ast
 import base64
 import copy
+import fcntl
 import hashlib
 import hmac
 import json
@@ -13,6 +14,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import tempfile
@@ -32,7 +34,44 @@ import tomlkit
 from flask import Response, jsonify, send_file, stream_with_context
 
 
-class PwnagotchLink(plugins.Plugin):
+MIN_PWNAGOTCHI_VERSION = "2.9.5.8"
+
+
+def _read_pwnagotchi_version():
+    version = getattr(pwnagotchi, "__version__", None)
+    if version:
+        return str(version).strip()
+    for path in ("/etc/pwnagotchi/version", "/usr/local/share/pwnagotchi/version"):
+        try:
+            with open(path, encoding="utf-8") as source:
+                version = source.read(128).strip()
+            if version:
+                return version
+        except (OSError, UnicodeError):
+            continue
+    return None
+
+
+def _supports_pwnagotchi(version):
+    # Compare numeric components (e.g. .10 is newer than .8), not strings.
+    match = re.fullmatch(r"[vV]?([0-9]{1,9}(?:\.[0-9]{1,9}){1,3})(?:\+[0-9A-Za-z.-]+)?", version or "")
+    if not match:
+        return False
+    current = tuple(map(int, match.group(1).split(".")))
+    minimum = tuple(map(int, MIN_PWNAGOTCHI_VERSION.split(".")))
+    return current + (0,) * (len(minimum) - len(current)) >= minimum
+
+
+_HOST_VERSION = _read_pwnagotchi_version()
+_HOST_SUPPORTED = _supports_pwnagotchi(_HOST_VERSION)
+if not _HOST_SUPPORTED:
+    logging.warning("[pwnagotchlink] plugin disabled: requires Pwnagotchi >= %s, detected %r",
+                    MIN_PWNAGOTCHI_VERSION, _HOST_VERSION or "unknown")
+
+
+# Plugin.__init_subclass__ creates and registers the instance before on_loaded.
+# On unsupported hosts do not invoke the loader or register any callback.
+class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     __author__ = "tiimjcb"
     __version__ = "0.1.0"
     __license__ = "MIT"
@@ -131,6 +170,8 @@ class PwnagotchLink(plugins.Plugin):
 
     def __init__(self):
         """Initialize runtime state used by HTTP handlers, SSE, and callbacks."""
+        if not _HOST_SUPPORTED:
+            raise RuntimeError("Unsupported Pwnagotchi version")
         self._update_lock = threading.Lock()
         self._update_job_lock = threading.Lock()
         self._update_jobs = {}
@@ -2967,7 +3008,7 @@ class PwnagotchLink(plugins.Plugin):
     def _disable_pairing_mode_in_config(self):
         """Disable only this plugin's flag through the shared TOML transaction."""
         with self._lock:
-            if not self._get_existing_config_path():
+            if not self._get_existing_config_path(for_write=True):
                 return False, None, "config_file_not_found"
             try:
                 path, raw, document = self._read_config_document()
@@ -2991,9 +3032,10 @@ class PwnagotchLink(plugins.Plugin):
             logging.info("[pwnagotchlink] pairing mode disabled in %s", path)
             return value, path, None
 
-    def _get_existing_config_path(self):
-        """Return the first available Pwnagotchi config path."""
-        for path in self.PWNAGOTCHI_CONFIG_PATHS:
+    def _get_existing_config_path(self, for_write=False):
+        """The plugin-local example is never a mutation target."""
+        paths = self.PWNAGOTCHI_CONFIG_PATHS
+        for path in (paths[:1] if for_write else paths):
             try:
                 if path and os.path.isfile(path):
                     return path
@@ -5209,29 +5251,7 @@ class PwnagotchLink(plugins.Plugin):
             return "pwnagotchi"
 
     def _get_pwnagotchi_version(self):
-        """Return the Pwnagotchi version string from the module or fallback files."""
-        try:
-            version = getattr(pwnagotchi, "__version__", None)
-            if version:
-                return str(version)
-        except Exception:
-            pass
-
-        try:
-            version_file_candidates = [
-                "/etc/pwnagotchi/version",
-                "/usr/local/share/pwnagotchi/version",
-            ]
-            for path in version_file_candidates:
-                if os.path.exists(path):
-                    with open(path, "r") as f:
-                        raw = f.read().strip()
-                    if raw:
-                        return raw
-        except Exception:
-            logging.debug("[pwnagotchlink] failed to read pwnagotchi version file", exc_info=True)
-
-        return None
+        return _HOST_VERSION
 
     def _get_enabled_plugins_count(self):
         """Count enabled plugins from the active main configuration."""
@@ -5249,13 +5269,14 @@ class PwnagotchLink(plugins.Plugin):
 
     # Configuration editing is file-based: never mutate the agent's live dictionary.
     # tomlkit preserves comments; all requested changes validate before a single write.
+    CONFIG_BACKUP_COUNT = 5
     CONFIG_MAX_BYTES = 1024 * 1024
     CONFIG_MAX_CHANGES = 256
 
     def _read_config_document(self, cache=False):
         """Cached documents are read-only; writers always request a fresh parse."""
         import tomlkit
-        path = self._get_existing_config_path()
+        path = self._get_existing_config_path(for_write=not cache)
         if not path or os.path.islink(path):
             raise ValueError("config_file_unavailable")
         metadata = os.stat(path)
@@ -5696,10 +5717,12 @@ class PwnagotchLink(plugins.Plugin):
             elif operation == "set":
                 if key in table and isinstance(table[key], dict):
                     raise ValueError("cannot_replace_section")
-                value = self._parse_plugin_config_value(change.get("value"), change.get("type"))
+                if change.get("value") is None:
+                    raise ValueError("invalid_change")
+                value = self._parse_plugin_config_value(change["value"], change.get("type"))
                 previous = table.unwrap().get(key) if hasattr(table, "unwrap") else table.get(key)
                 self._validate_configuration_value(path, value, previous)
-                if value != previous:
+                if not self._same_config_value(value, previous):
                     table[key] = value
             elif operation == "delete":
                 if self._config_path_sensitive(path):
@@ -5712,36 +5735,124 @@ class PwnagotchLink(plugins.Plugin):
             else:
                 raise ValueError("unsupported_operation")
 
-    def _write_config_document(self, path, original, document):
+    @staticmethod
+    def _same_config_value(left, right):
+        # Python considers True, 1 and 1.0 equal. TOML treats them as different types.
+        if type(left) is not type(right):
+            return False
+        same = PwnagotchLink._same_config_value
+        if isinstance(left, dict):
+            return left.keys() == right.keys() and all(same(left[k], right[k]) for k in left)
+        if isinstance(left, list):
+            return len(left) == len(right) and all(same(a, b) for a, b in zip(left, right))
+        if isinstance(left, float):
+            return left.hex() == right.hex()
+        if hasattr(left, "isoformat"):
+            return left.isoformat() == right.isoformat()
+        return left == right
+
+    def _verify_config_changes(self, original, updated, changes, plugin_name):
+        """Replay the validated intent on plain values, independently of tomlkit's editor."""
+        expected = tomlkit.parse(original.decode("utf-8")).unwrap()
+        root = expected
+        if plugin_name is not None:
+            for segment in ("main", "plugins", plugin_name):
+                root = root.setdefault(segment, {})
+        for change in changes:
+            table = root
+            for segment in change["path"][:-1]:
+                table = table[segment]
+            key = change["path"][-1]
+            operation = change["operation"]
+            if operation == "delete":
+                del table[key]
+            elif operation == "section":
+                table[key] = {}
+            elif operation == "set":
+                table[key] = self._parse_plugin_config_value(change["value"], change["type"])
+            else:
+                raise ValueError("unsupported_operation")
+        actual = tomlkit.parse(updated.decode("utf-8")).unwrap()
+        if not self._same_config_value(expected, actual):
+            raise ValueError("unexpected_config_change")
+
+    def _rotate_config_backups(self, backup):
+        # Keep .bak compatible with earlier versions, then .bak.1 through .bak.4.
+        for index in range(self.CONFIG_BACKUP_COUNT - 1, 0, -1):
+            previous = backup if index == 1 else backup + "." + str(index - 1)
+            if not os.path.lexists(previous):
+                continue
+            info = os.lstat(previous)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise ValueError("unsafe_config_backup")
+            os.replace(previous, backup + "." + str(index))
+
+    def _write_config_document(self, path, original, document, changes, plugin_name):
+        if path != self._get_existing_config_path(for_write=True):
+            raise ValueError("config_file_unavailable")
         updated = tomlkit.dumps(document).encode("utf-8")
         if len(updated) > self.CONFIG_MAX_BYTES:
             raise ValueError("config_file_too_large")
-        tomlkit.parse(updated.decode("utf-8"))
-        with open(path, "rb") as source:
-            if source.read() != original:
-                raise ValueError("config_conflict")
-        if updated == original:
-            return original
-        metadata = os.stat(path)
-        def atomic_write(target, data):
-            descriptor, temporary = tempfile.mkstemp(prefix=".pwnagotchlink-config-", dir=os.path.dirname(path))
+        self._verify_config_changes(original, updated, changes, plugin_name)
+        directory = os.path.dirname(path)
+        # Lock the directory rather than the live inode: a rename changes that inode.
+        lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        pending = []
+        try:
             try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("config_conflict") from None
+            metadata = os.lstat(path)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise ValueError("config_file_unavailable")
+
+            def check_original():
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+                    current = os.fstat(source.fileno())
+                    if (not os.path.samestat(metadata, current)
+                            or current.st_ctime_ns != metadata.st_ctime_ns
+                            or source.read(self.CONFIG_MAX_BYTES + 1) != original):
+                        raise ValueError("config_conflict")
+                if not os.path.samestat(metadata, os.lstat(path)):
+                    raise ValueError("config_conflict")
+
+            def stage(data, mode):
+                descriptor, temporary = tempfile.mkstemp(prefix=".pwnagotchlink-config-", dir=directory)
+                pending.append(temporary)
                 with os.fdopen(descriptor, "wb") as output:
-                    # Backups also contain credentials; never broaden mkstemp's
-                    # owner-only access. The live file retains its original mode.
-                    mode = metadata.st_mode & 0o777 if target == path else 0o600
-                    os.fchmod(output.fileno(), mode)
                     os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+                    os.fchmod(output.fileno(), mode)
                     output.write(data)
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(temporary, target)
-            finally:
-                if os.path.exists(temporary):
+                return temporary
+
+            check_original()
+            if updated == original:
+                return original
+            replacement = stage(updated, metadata.st_mode & 0o777)
+            backup = path + ".pwnagotchlink.bak"
+            saved = stage(original, 0o600)
+            check_original()
+            self._rotate_config_backups(backup)
+            os.replace(saved, backup)
+            os.fsync(lock)
+            check_original()
+            os.replace(replacement, path)
+            try:
+                os.fsync(lock)
+            except OSError:
+                # The replacement has already committed. Do not invite a second write.
+                logging.exception("[pwnagotchlink] config directory sync failed after replacement")
+            return updated
+        finally:
+            os.close(lock)
+            for temporary in pending:
+                try:
                     os.unlink(temporary)
-        atomic_write(path + ".pwnagotchlink.bak", original)
-        atomic_write(path, updated)
-        return updated
+                except FileNotFoundError:
+                    pass
 
     def _handle_save_configuration(self, request, plugin_name=None):
         if not self._configuration_sealing_available():
@@ -5783,11 +5894,14 @@ class PwnagotchLink(plugins.Plugin):
             if payload.get("revision") != self._config_revision(raw):
                 raise ValueError("config_conflict")
             prefix = [] if plugin_name is None else ["main", "plugins", plugin_name]
-            if any(self._config_path_sensitive(prefix + change["path"])
-                   for change in changes if isinstance(change, dict) and isinstance(change.get("path"), list)
-                   and change["path"] and all(isinstance(key, str) for key in change["path"])):
-                if payload.get("acknowledge_sensitive") is not True:
-                    raise ValueError("sensitive_confirmation_required")
+            sensitive = sorted(".".join(prefix + change["path"]) for change in changes
+                               if isinstance(change, dict) and isinstance(change.get("path"), list)
+                               and change["path"] and all(isinstance(key, str) for key in change["path"])
+                               and self._config_path_sensitive(prefix + change["path"]))
+            # Older clients sent a blanket true even when no review was displayed.
+            if sensitive and (payload.get("acknowledge_sensitive") is not True
+                              or payload.get("confirmed_sensitive_paths") != sensitive):
+                raise ValueError("sensitive_confirmation_required")
             scope = self._configuration_scope(payload["scope"]) if "scope" in payload else None
             if scope is not None:
                 for change in changes:
@@ -5806,7 +5920,7 @@ class PwnagotchLink(plugins.Plugin):
                 change["path"] if change["operation"] == "section" else change["path"][:-1] for change in changes]
             snapshot = self._config_snapshot(document, raw, plugin_name=plugin_name, scope=scope,
                                              extra_paths=extra_paths, secure=secure)
-            updated = self._write_config_document(path, raw, document)
+            updated = self._write_config_document(path, raw, document, changes, plugin_name)
             snapshot.update(revision=self._config_revision(updated), requires_restart=True)
             return snapshot
 

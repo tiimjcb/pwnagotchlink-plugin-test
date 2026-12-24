@@ -73,7 +73,7 @@ if not _HOST_SUPPORTED:
 # On unsupported hosts do not invoke the loader or register any callback.
 class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     __author__ = "tiimjcb"
-    __version__ = "0.1.0"
+    __version__ = "0.1.0-test.1"
     __license__ = "MIT"
     __description__ = "Companion API with typed SSE stream for PwnagotchLink iOS app"
 
@@ -2139,8 +2139,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         if channel not in ("production", "preprod"):
             return self._json_response({"ok": False, "error": "invalid_update_request"}), 400
         tag = payload.get("tag")
-        if tag is not None and (not isinstance(tag, str) or not re.fullmatch(
-                r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag)):
+        if tag is not None and not self._valid_update_tag(tag, channel):
             return self._json_response({"ok": False, "error": "invalid_release_tag"}), 400
         if "prepare" in payload or "request_id" in payload:
             job_id = payload.get("request_id")
@@ -2189,6 +2188,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             self._update_lock.release()
             return self._json_response({"ok": False, "error": "plugin_update_failed"}), 502
 
+    @staticmethod
+    def _valid_update_tag(tag, channel):
+        base = r"[0-9]+\.[0-9]+\.[0-9]+"
+        pattern = base + r"(?:-test\.[1-9][0-9]*)?" if channel == "preprod" else "v?" + base
+        return isinstance(tag, str) and re.fullmatch(pattern, tag) is not None
+
     def _install_update(self, tag, channel):
         suffix = "-test" if channel == "preprod" else ""
         repository = "tiimjcb/pwnagotchlink-plugin" + suffix
@@ -2202,7 +2207,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 latest = json.loads(self._download_update_file(
                     "https://api.github.com/repos/%s/releases/latest" % repository, 256 * 1024))
                 tag = latest.get("tag_name", "")
-                if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
+                if not self._valid_update_tag(tag, channel):
                     raise ValueError("Latest release has an unsupported tag")
             base = "https://github.com/%s/releases/download/%s/" % (repository, tag)
             logging.info("[pwnagotchlink] update downloading release tag=%s", tag)

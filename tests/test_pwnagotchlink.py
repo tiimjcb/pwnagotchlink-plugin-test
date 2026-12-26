@@ -6,10 +6,15 @@ integration and HTTP handlers so behavior matches a Pwnagotchi web request.
 """
 
 import builtins
+import hashlib
+import hmac
 import importlib.util
 import json
 import os
+import secrets
+import stat
 import sys
+import time
 import types
 from pathlib import Path
 from unittest import mock
@@ -200,6 +205,64 @@ def test_live_stream_subscriber_cap_and_release(app, plugin):
     plugin._remove_subscriber(third[0])
 
 
+def test_uniterated_stream_response_releases_subscriber_slot(app, plugin):
+    plugin.SSE_MAX_SUBSCRIBERS = 1
+    with app.test_request_context("/plugins/pwnagotchlink/stream", method="GET"):
+        response = plugin._stream_response()
+    assert isinstance(response, Response)
+    assert len(plugin._subscribers) == 1
+
+    # HEAD requests and early disconnects close the response without ever
+    # iterating the generator, so body-finally cleanup alone is not enough.
+    response.close()
+    assert plugin._subscribers == {}
+
+    with app.test_request_context("/plugins/pwnagotchlink/stream", method="GET"):
+        second = plugin._stream_response()
+    assert isinstance(second, Response)
+    second.close()
+    assert plugin._subscribers == {}
+
+
+def _signed_empty_request_headers(plugin, method, path):
+    token = plugin._get_registered_auth_token()
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    payload = "\n".join((
+        method,
+        path,
+        "[]",
+        hashlib.sha256(b"").hexdigest(),
+        timestamp,
+        nonce,
+    ))
+    signature = hmac.new(token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "X-PwnagotchLink-Timestamp": timestamp,
+        "X-PwnagotchLink-Nonce": nonce,
+        "X-PwnagotchLink-Signature": signature,
+    }
+
+
+def test_head_stream_request_releases_subscriber_slot(app, plugin):
+    plugin.SSE_MAX_SUBSCRIBERS = 1
+    plugin._write_pairing_state("a" * 64, "client", "test", "0.1.0")
+    client = app.test_client()
+    path = "/plugins/pwnagotchlink/stream"
+    headers = _signed_empty_request_headers(plugin, "HEAD", path)
+
+    response = client.head(path, headers=headers)
+    assert response.status_code == 200
+    response.close()
+    assert plugin._subscribers == {}
+
+    with app.test_request_context(path, method="GET"):
+        follow_up = plugin._stream_response()
+    assert isinstance(follow_up, Response)
+    follow_up.close()
+    assert plugin._subscribers == {}
+
+
 def test_log_stream_cap_and_release(app, plugin, tmp_path, monkeypatch):
     log_path = tmp_path / "pwnagotchi.log"
     log_path.write_text("one\ntwo\n", encoding="utf-8")
@@ -229,6 +292,11 @@ def test_handshake_meta_is_written_atomically(plugin, monkeypatch):
     meta_path = plugin._meta_path_for_pcap(str(capture))
     first = json.loads(Path(meta_path).read_text(encoding="utf-8"))
     assert first["filename"] == capture.name
+    assert stat.S_IMODE(os.stat(meta_path).st_mode) == 0o600
+
+    os.chmod(meta_path, 0o640)
+    plugin._write_handshake_meta(str(capture), None, None)
+    assert stat.S_IMODE(os.stat(meta_path).st_mode) == 0o640
 
     old_text = Path(meta_path).read_text(encoding="utf-8")
 

@@ -2664,6 +2664,15 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "message": "Too many live stream connections are already open.",
             }), 429
 
+        released = False
+
+        def release_subscriber():
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._remove_subscriber(subscriber_id)
+
         def generate():
             """Yield the initial state followed by subscriber events and keepalives."""
             try:
@@ -2716,17 +2725,23 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             except Exception:
                 logging.exception("[pwnagotchlink] SSE stream crashed")
             finally:
-                self._remove_subscriber(subscriber_id)
+                release_subscriber()
 
-        return Response(
-            stream_with_context(generate()),
-            mimetype="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        try:
+            response = Response(
+                stream_with_context(generate()),
+                mimetype="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        except Exception:
+            release_subscriber()
+            raise
+        response.call_on_close(release_subscriber)
+        return response
 
     def _logs_stream_response(self, request):
         """Create a dedicated SSE log stream with an initial tail snapshot."""
@@ -4536,7 +4551,9 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             try:
                 mode = stat.S_IMODE(os.stat(meta_path).st_mode)
             except OSError:
-                mode = 0o644
+                # Match the private default of mkstemp/GPS sidecars instead of
+                # exposing capture metadata through a permissive chmod.
+                mode = 0o600
             os.chmod(temporary, mode)
             os.replace(temporary, meta_path)
             temporary = None

@@ -101,6 +101,9 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     AUTH_HEADER_NONCE = "X-PwnagotchLink-Nonce"
     AUTH_HEADER_SIGNATURE = "X-PwnagotchLink-Signature"
     DEFAULT_AUTH_MAX_SKEW_SECONDS = 90
+    CLOCK_CHALLENGE_LIMIT = 64
+    SSE_MAX_SUBSCRIBERS = 4
+    SSE_MAX_LOG_STREAMS = 2
     MUTATION_ROUTES = frozenset((
         "pair", "register", "register-temp-code", "clock/sync", "gps/phone", "config/save", "plugins/config/save",
         "plugins/toggle", "plugin-toggle", "plugins/config/set", "plugins/config/add", "plugins/config/delete",
@@ -228,6 +231,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
 
         self._subscribers = {}
         self._next_subscriber_id = 1
+        self._log_stream_count = 0
         self._handshake_event_timers = set()
 
         self._last_ui_state = None
@@ -759,12 +763,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "error": "not_found",
             }), 404
 
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] webhook error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_webhook_error",
-                "message": str(e),
+                "message": "The request could not be completed.",
             }), 500
 
     # -------------------------------------------------------------------------
@@ -933,11 +937,14 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         )
 
         if not self._is_supported_pair_version(app_version):
+            plugin_series = self._plugin_version_series()
+            required_major = plugin_series[0] if plugin_series else self.REGISTER_MIN_APP_MAJOR
             return self._json_response({
                 "ok": False,
                 "error": "unsupported_app_version",
                 "message": "This app version is not compatible with the plugin pairing flow.",
-                "required_app_major": self.REGISTER_MIN_APP_MAJOR,
+                "required_app_major": required_major,
+                "required_app_series": ".".join(str(part) for part in plugin_series) if plugin_series else None,
             }), 400
 
         clock_sync = self._sync_clock_from_phone(payload.get("timestamp"))
@@ -973,7 +980,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             "pwnagotchi_version": self._get_pwnagotchi_version(),
             "pairing_allowed": self._get_allow_pwnagotchlink_pairing(),
             "has_backend_token": self._has_backend_auth_token(),
-                    "local_mode": self._is_local_mode(),
+            "local_mode": self._is_local_mode(),
             "client_id": client_id,
             "auth_token": auth_token,
             "replaced_existing_pairing": replacing_existing_pairing,
@@ -1080,22 +1087,28 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         }), 200
 
     def _is_supported_pair_version(self, app_version):
-        """Accept only app versions compatible with the current pairing contract."""
-        if not app_version:
-            return True
+        """Accept only apps matching the plugin's major.minor version series."""
+        series = self._parse_version_series(app_version)
+        plugin_series = self._plugin_version_series()
+        return series is not None and plugin_series is not None and series == plugin_series
 
-        major = self._parse_version_major(app_version)
-        if major is None:
-            return False
-        return major >= self.REGISTER_MIN_APP_MAJOR
+    def _plugin_version_series(self):
+        """Return the plugin's own (major, minor) compatibility series."""
+        return self._parse_version_series(self.__version__)
 
-    def _parse_version_major(self, version_value):
-        """Extract the major number from a semantic-ish version string."""
+    @staticmethod
+    def _parse_version_series(version_value):
+        """Extract the major.minor series from a semantic-ish version string."""
         version_text = str(version_value or "").strip()
-        match = re.match(r"^v?(\d+)", version_text)
+        if not version_text:
+            return None
+        match = re.fullmatch(
+            r"[vV]?(\d{1,9})\.(\d{1,9})(?:\.\d{1,9})?(?:[-+][0-9A-Za-z.+-]+)?(?:\s+.*)?",
+            version_text,
+        )
         if not match:
             return None
-        return self._safe_int(match.group(1))
+        return int(match.group(1)), int(match.group(2))
 
     def _sync_clock_from_phone(self, timestamp):
         """Use the paired phone as fallback only when the kernel is not NTP synchronized."""
@@ -1135,8 +1148,10 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 self._clock_challenges = {
                     key: expiry for key, expiry in self._clock_challenges.items() if expiry > now
                 }
-                if len(self._clock_challenges) >= 64:
-                    return self._json_response({"ok": False, "error": "busy"}), 429
+                # Evict the oldest live challenge instead of returning busy: an
+                # unauthenticated client must not be able to block clock recovery.
+                while self._clock_challenges and len(self._clock_challenges) >= self.CLOCK_CHALLENGE_LIMIT:
+                    self._clock_challenges.pop(next(iter(self._clock_challenges)), None)
                 challenge = secrets.token_hex(32)
                 self._clock_challenges[challenge] = now + 30
             response = self._json_response({"ok": True, "challenge": challenge})
@@ -2272,12 +2287,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "mode": mode.lower(),
             }), 200
 
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] restart handler error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_error",
-                "message": str(e),
+                "message": "The restart request could not be completed.",
             }), 500
 
     def _handle_reset_rpizero2_wifi(self, request):
@@ -2314,12 +2329,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "commands_count": len(commands),
             }), 200
 
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] reset rpizero2 wifi handler error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_error",
-                "message": str(e),
+                "message": "The Wi-Fi reset request could not be completed.",
             }), 500
 
     def _handle_reboot(self, request):
@@ -2332,12 +2347,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "scheduled": True,
                 "rebooting": True,
             }), 200
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] reboot handler error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_error",
-                "message": str(e),
+                "message": "The reboot request could not be completed.",
             }), 500
 
     def _handle_shutdown(self, request):
@@ -2350,12 +2365,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "scheduled": True,
                 "shutting_down": True,
             }), 200
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] shutdown handler error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_error",
-                "message": str(e),
+                "message": "The shutdown request could not be completed.",
             }), 500
 
     def _handle_disable_pairing_mode(self, request):
@@ -2403,12 +2418,12 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "updated": changed,
             }), 200
 
-        except Exception as e:
+        except Exception:
             logging.exception("[pwnagotchlink] disable pairing mode handler error")
             return self._json_response({
                 "ok": False,
                 "error": "internal_error",
-                "message": str(e),
+                "message": "The pairing-mode request could not be completed.",
             }), 500
 
     def _schedule_restart_in_mode(self, mode):
@@ -2642,6 +2657,21 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     def _stream_response(self):
         """Create the SSE response consumed by the companion mobile application."""
         subscriber_id, subscriber_queue = self._add_subscriber()
+        if subscriber_id is None:
+            return self._json_response({
+                "ok": False,
+                "error": "too_many_streams",
+                "message": "Too many live stream connections are already open.",
+            }), 429
+
+        released = False
+
+        def release_subscriber():
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._remove_subscriber(subscriber_id)
 
         def generate():
             """Yield the initial state followed by subscriber events and keepalives."""
@@ -2695,22 +2725,34 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             except Exception:
                 logging.exception("[pwnagotchlink] SSE stream crashed")
             finally:
-                self._remove_subscriber(subscriber_id)
+                release_subscriber()
 
-        return Response(
-            stream_with_context(generate()),
-            mimetype="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        try:
+            response = Response(
+                stream_with_context(generate()),
+                mimetype="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        except Exception:
+            release_subscriber()
+            raise
+        response.call_on_close(release_subscriber)
+        return response
 
     def _logs_stream_response(self, request):
         """Create a dedicated SSE log stream with an initial tail snapshot."""
         tail_lines = self._get_log_tail_lines(request)
         log_path = self._get_log_file_path()
+        if not self._acquire_log_stream_slot():
+            return self._json_response({
+                "ok": False,
+                "error": "too_many_log_streams",
+                "message": "Too many live log streams are already open.",
+            }), 429
 
         def generate():
             """Yield the initial snapshot then follow appended log lines."""
@@ -2771,15 +2813,30 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             finally:
                 self._close_log_follow_state(locals().get("state"))
 
-        return Response(
-            stream_with_context(generate()),
-            mimetype="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
+        spent = False
+
+        def release_log_stream_slot():
+            nonlocal spent
+            if spent:
+                return
+            spent = True
+            self._release_log_stream_slot()
+
+        try:
+            response = Response(
+                stream_with_context(generate()),
+                mimetype="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+        except Exception:
+            release_log_stream_slot()
+            raise
+        response.call_on_close(release_log_stream_slot)
+        return response
 
     def _format_sse(self, event_name, payload, include_session=True):
         """Encode an SSE event frame with the plugin payload format."""
@@ -2932,14 +2989,31 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         return {"text": text}
 
     def _add_subscriber(self):
-        """Register a new SSE subscriber queue and return its identifier."""
+        """Register a bounded SSE subscriber queue and return its identifier."""
         with self._lock:
+            if len(self._subscribers) >= self.SSE_MAX_SUBSCRIBERS:
+                logging.warning("[pwnagotchlink] SSE subscriber limit reached (%d)", self.SSE_MAX_SUBSCRIBERS)
+                return None, None
             subscriber_id = self._next_subscriber_id
             self._next_subscriber_id += 1
             subscriber_queue = queue.Queue(maxsize=self.SUBSCRIBER_QUEUE_SIZE)
             self._subscribers[subscriber_id] = subscriber_queue
         logging.info("[pwnagotchlink] SSE subscriber connected: %s", subscriber_id)
         return subscriber_id, subscriber_queue
+
+    def _acquire_log_stream_slot(self):
+        """Reserve one bounded log-stream slot for an active SSE response."""
+        with self._lock:
+            if self._log_stream_count >= self.SSE_MAX_LOG_STREAMS:
+                logging.warning("[pwnagotchlink] log stream limit reached (%d)", self.SSE_MAX_LOG_STREAMS)
+                return False
+            self._log_stream_count += 1
+            return True
+
+    def _release_log_stream_slot(self):
+        """Return a log-stream slot when its response closes."""
+        with self._lock:
+            self._log_stream_count = max(0, self._log_stream_count - 1)
 
     def _remove_subscriber(self, subscriber_id):
         """Remove an SSE subscriber queue when the client disconnects."""
@@ -3117,7 +3191,6 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                 "ok": False,
                 "error": "log_not_found",
                 "message": "The current Pwnagotchi log file is not available.",
-                "path": log_path,
             }), 404
 
         filename = "pwnagotchi-logs.log"
@@ -3281,10 +3354,10 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     os.remove(path)
                     deleted.append(os.path.basename(path))
                     logging.info("[pwnagotchlink] deleted handshake data: %s", path)
-                except Exception as e:
+                except Exception:
                     failed.append({
                         "filename": os.path.basename(path),
-                        "message": str(e),
+                        "message": "Unable to delete file.",
                     })
                     logging.exception("[pwnagotchlink] failed deleting handshake data: %s", path)
 
@@ -4467,13 +4540,33 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         }
 
         payload = {key: value if value is not None else previous.get(key) for key, value in payload.items()}
+        temporary = None
         try:
-            with open(meta_path, "w", encoding="utf-8") as f:
+            meta_dir = os.path.dirname(meta_path) or "."
+            descriptor, temporary = tempfile.mkstemp(prefix=".pwnagotchlink-meta-", dir=meta_dir)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                mode = stat.S_IMODE(os.stat(meta_path).st_mode)
+            except OSError:
+                # Match the private default of mkstemp/GPS sidecars instead of
+                # exposing capture metadata through a permissive chmod.
+                mode = 0o600
+            os.chmod(temporary, mode)
+            os.replace(temporary, meta_path)
+            temporary = None
             logging.info("[pwnagotchlink] handshake metadata written: filename=%s session=%s captured_at=%.3f",
                          filename_only, payload["session"], payload["captured_at"])
         except Exception:
             logging.exception("[pwnagotchlink] failed writing meta file %s", meta_path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    logging.debug("[pwnagotchlink] failed removing meta temp file %s", temporary, exc_info=True)
 
     def _capture_stem(self, path):
         """Strip either supported capture suffix without changing the stable slug."""
@@ -6263,7 +6356,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         return None
 
     def _get_cpu_model(self):
-        """Prefer the CPU name, never the numeric per-core processor index."""
+        """Prefer the board/CPU name, never the numeric per-core processor index."""
         try:
             with open("/proc/cpuinfo", "r") as f:
                 fields = {}
@@ -6272,11 +6365,13 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
                     if not separator:
                         continue
                     key, value = key.strip().lower(), value.strip()
-                    if (key in ("model name", "processor", "hardware") and value
+                    if (key in ("model", "model name", "processor", "hardware") and value
                             and not value.isdecimal()):
                         fields.setdefault(key, value)
 
-            for key in ("model name", "processor", "hardware"):
+            # Raspberry Pi exposes the human-readable board name as "Model"
+            # and only the SoC as "Hardware"; x86 uses "model name".
+            for key in ("model", "model name", "processor", "hardware"):
                 if key in fields:
                     return fields[key]
         except Exception:

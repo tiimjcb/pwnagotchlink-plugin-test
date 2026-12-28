@@ -73,7 +73,7 @@ if not _HOST_SUPPORTED:
 # On unsupported hosts do not invoke the loader or register any callback.
 class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     __author__ = "tiimjcb"
-    __version__ = "0.1.0-test.1"
+    __version__ = "0.1.1-test.1"
     __license__ = "MIT"
     __description__ = "Companion API with typed SSE stream for PwnagotchLink iOS app"
 
@@ -162,6 +162,8 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
     _STATUS_TRIGGER_FIELDS = (
         "face",
         "message",
+        "battery",
+        "battery_plugged",
     )
     _IGNORED_STATUS_PLACEHOLDERS = frozenset((
         (AWAKE_FACE, ""),
@@ -2531,6 +2533,7 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
             "is_waiting": is_waiting,
             "latest-handshake": latest_handshake,
             "battery": battery,
+            "battery_plugged": self._battery_plugged(battery),
         })
 
     def _build_system_metrics_state(self):
@@ -2559,7 +2562,11 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         """Broadcast a status update only when visible UI values have changed."""
         try:
             face, message = self._read_ui_values("face", "status")
-            trigger_state = {"face": face, "message": message}
+            battery = self._get_battery_level()
+            trigger_state = {
+                "face": face, "message": message,
+                "battery": battery, "battery_plugged": self._battery_plugged(battery),
+            }
 
             with self._lock:
                 if self._is_ignored_status_placeholder(trigger_state):
@@ -6106,24 +6113,25 @@ class PwnagotchLink(plugins.Plugin if _HOST_SUPPORTED else object):
         native = getattr(plugins, "loaded", {}).get("pisugarx")
         self._pisugar = getattr(native, "ps", None)
 
-    def _get_power_supply_type(self):
-        """Classify the current power source for the mobile companion API."""
+    def _battery_plugged(self, level):
+        """Use the same external power signal as PiSugarX's CHG label."""
+        if level is None:
+            return None
         try:
-            self._init_pisugar()
-
-            if self._pisugar is not None:
-                try:
-                    level = self._get_battery_level()
-                    charging = self._pisugar.battery_charging
-
-                    if level is not None:
-                        if charging:
-                            return "battery_charging"
-                        return "battery"
-                except Exception:
-                    logging.debug("[pwnagotchlink] PiSugar power detection failed", exc_info=True)
+            reader = self._pisugar
+            getter = getattr(reader, "get_battery_power_plugged", None)
+            value = getter() if callable(getter) else getattr(reader, "battery_charging", None)
+            if isinstance(value, (bool, int)) and value in (0, 1):
+                return bool(value)
         except Exception:
-            logging.debug("[pwnagotchlink] power type via PiSugar failed", exc_info=True)
+            logging.debug("[pwnagotchlink] PiSugar power detection failed", exc_info=True)
+        return None
+
+    def _get_power_supply_type(self):
+        """Keep the original status values for older clients."""
+        level = self._get_battery_level()
+        if level is not None:
+            return "battery_charging" if self._battery_plugged(level) else "battery"
 
         try:
             base = "/sys/class/power_supply"

@@ -44,7 +44,7 @@
 ## Installation
 
 1. [Join our Discord server](https://discord.gg/Y6KWAsBdeC) to get the TestFlight invitation. Open it on your iPhone and install PwnagotchLink.
-2. [Download the plugin](https://github.com/tiimjcb/pwnagotchlink-plugin-test/releases/latest/download/pwnagotchlink.py) and copy `pwnagotchlink.py` to your Pwnagotchi’s custom plugins directory. The first two version numbers must match your app. For example, app `0.1.0` works with plugin `0.1.0-test.1` or `0.1.1-test.2`. Choose a [previous release](https://github.com/tiimjcb/pwnagotchlink-plugin-test/releases) if needed.
+2. [Download the plugin](https://github.com/tiimjcb/pwnagotchlink-plugin-test/releases/latest/download/pwnagotchlink.py) and copy `pwnagotchlink.py` to your Pwnagotchi’s custom plugins directory. The first two version numbers must match your app. For example, app `0.1.0` works with plugin `0.1.0-test.1` or `0.1.1-test.1`. Choose a [previous release](https://github.com/tiimjcb/pwnagotchlink-plugin-test/releases) if needed.
 3. Back up `/etc/pwnagotchi/config.toml`. Add or update this section in the existing file.
 
    ```toml

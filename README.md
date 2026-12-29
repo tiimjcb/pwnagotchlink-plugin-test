@@ -1,3 +1,9 @@
+> **Final migration release:** `0.1.1-test.2` lets existing TestFlight users update
+> from the app before the move to the unified repository. After installing it and
+> updating the iOS app to a build using the common repository, install
+> [`v0.1.1-test.3`](https://github.com/tiimjcb/pwnagotchlink-plugin/releases/tag/v0.1.1-test.3)
+> through the app. Two updates across the migration are expected.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/icon.webp">
